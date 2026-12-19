@@ -6,6 +6,7 @@
 #include <dbghelp.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cerrno>
