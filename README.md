@@ -5,7 +5,7 @@
 - 走官方启动器的正常资源检查、登录和启动流程，不伪造共享内存握手，也不修改任何游戏文件。
 - 启动器只需要短暂隐藏，窗口恢复/出错时会把官方启动器窗口重新显示出来。
 - 检测到官方启动器需要或正在更新时，会恢复窗口并提示你先完成更新，不会一直卡住。
-- 游戏退出后自动关闭本次启动的官方启动器（包括它的监控子进程）。
+- 游戏退出时立即关闭本次启动的官方启动器（包括它的监控子进程），不会在退出后闪出启动器窗口。
 - 单文件 EXE，无需安装运行库；内置官方启动器图标；需要管理员权限（官方启动器本身要求管理员）。
 
 ## 使用
@@ -40,12 +40,12 @@ SilverPalaceLaunchBridge.exe --validate [--install-root <目录>] [--config <ini
 ## 工作原理
 
 1. 从 EXE 所在目录向上查找安装根目录（包含版本目录与 `Silver Palace` 游戏目录），选择版本号最高的 `*\SilverPalaceLauncherCN.exe` 作为官方启动器。
-2. 以隐藏方式启动官方启动器，并用后台线程持续抑制主窗口（Win32 类名 `Qt693QWindowOwnDCIcon`，也会匹配 `Qt*QWindowOwnDC*` 以及标题“白银之城”）显示。
+2. 以隐藏方式启动官方启动器，并用 WinEvent 钩子 + 后台轮询持续抑制主窗口（Win32 类名 `Qt693QWindowOwnDCIcon`，也会匹配 `Qt*QWindowOwnDC*` 以及标题“白银之城”）显示。
 3. 通过 Windows UI Automation 读取开始按钮控件（类名 `GameStatusButton`）的状态：
    - 文案为“开始游戏”且按钮可用：向启动器窗口发送鼠标消息点击按钮。
    - 文案包含更新/下载/暂停/校验等关键词并持续约 2.5 秒：恢复启动器窗口，提示先在官方启动器中完成更新，然后退出。
    - 超时仍未就绪：停止隐藏并恢复启动器窗口，弹出错误提示。
-4. 等待官方启动器按正常流程拉起 `SilverPalaceClient-Win64-Shipping.exe`，跟踪该进程；游戏退出并稳定一段时间后关闭本次启动的官方启动器与 `SilverPalaceMonitorCN.exe` 子进程，桥接器退出。
+4. 等待官方启动器按正常流程拉起 `SilverPalaceClient-Win64-Shipping.exe`，跟踪该进程；游戏进程退出时立即在隐藏状态下结束本次启动的官方启动器（避免启动器自动弹回窗口时闪现），随后清理 `SilverPalaceMonitorCN.exe` 子进程并退出。
 
 全程不注入游戏进程、不读写游戏内存、不修改游戏文件，也不访问网络。日志只写入 EXE 同目录的 `SilverPalaceLaunchBridge-log\SilverPalaceLaunchBridge.log`（保留 7 天）。
 
@@ -60,6 +60,7 @@ SilverPalaceLaunchBridge.exe --validate [--install-root <目录>] [--config <ini
 
 ## 常见问题
 
+- **关闭游戏后启动器会闪一下**：v1.0.1 已修复。官方启动器会在游戏进程退出时自动恢复窗口；现在桥接器会等游戏进程句柄退出后立即结束隐藏中的启动器，并用 WinEvent 钩子 + 5ms 轮询抑制窗口显示。
 - **界面/日志提示需要更新**：桥接器会恢复官方启动器窗口并退出，请在官方启动器中完成更新后重新运行桥接器。
 - **提示找不到安装目录**：确认启动器是国服安装版并包含 `1.2.x.x\SilverPalaceLauncherCN.exe` 和 `Silver Palace\SilverPalace\Binaries\Win64\SilverPalaceClient-Win64-Shipping.exe`，或用 `--install-root` 指定安装根目录。
 - **官方启动器改了 UI 或类名**：可在 INI 中调整 `WindowClassName` / `StatusButtonClassName` / `ReadyButtonTexts` / `UpdateKeywords`，并查看日志里的 `launcher.status` 记录。

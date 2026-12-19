@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SilverPalaceLaunchBridge VERSION 1.0.0 LANGUAGES CXX RC)
+project(SilverPalaceLaunchBridge VERSION 1.0.1 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "SilverPalaceLaunchBridge only builds on Windows.")

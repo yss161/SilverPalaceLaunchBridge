@@ -9,6 +9,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -37,7 +38,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr wchar_t ProductName[] = L"SilverPalaceLaunchBridge";
-constexpr wchar_t BridgeVersion[] = L"1.0.0";
+constexpr wchar_t BridgeVersion[] = L"1.0.1";
 constexpr wchar_t ConfigFileName[] = L"SilverPalaceLaunchBridge.ini";
 constexpr wchar_t LogDirectoryName[] = L"SilverPalaceLaunchBridge-log";
 constexpr wchar_t LogFileName[] = L"SilverPalaceLaunchBridge.log";
@@ -850,31 +851,42 @@ bool ContainsUpdateKeyword(const std::wstring& text, const Configuration& config
 
 struct WindowInfo { HWND handle = nullptr; DWORD pid = 0; std::wstring className; int width = 0; int height = 0; };
 
+bool DescribeLauncherWindow(HWND window, const Configuration& config, std::wstring* classNameOut, int* widthOut, int* heightOut) {
+    wchar_t className[256]{};
+    GetClassNameW(window, className, 256);
+    wchar_t title[512]{};
+    GetWindowTextW(window, title, 512);
+    RECT rect{};
+    if (!GetClientRect(window, &rect)) return false;
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) {
+        if (!GetWindowRect(window, &rect)) return false;
+        width = rect.right - rect.left;
+        height = rect.bottom - rect.top;
+    }
+    const bool classMatch = _wcsicmp(className, config.windowClassName.c_str()) == 0 ||
+        (_wcsnicmp(className, L"Qt", 2) == 0 && wcsstr(className, L"QWindowOwnDC") != nullptr);
+    const bool titleMatch = !config.windowTitle.empty() && wcsstr(title, config.windowTitle.c_str()) != nullptr;
+    const bool bigEnough = width >= 500 && height >= 300;
+    if (!classMatch && !(titleMatch && bigEnough)) return false;
+    if (classNameOut) *classNameOut = className;
+    if (widthOut) *widthOut = width;
+    if (heightOut) *heightOut = height;
+    return true;
+}
+
 BOOL CALLBACK CollectWindowsCallback(HWND window, LPARAM parameter) {
     struct Context { const std::unordered_set<DWORD>* pids; const Configuration* config; std::vector<WindowInfo>* windows; };
     auto* context = reinterpret_cast<Context*>(parameter);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
     if (!context->pids->contains(pid)) return TRUE;
-    wchar_t className[256]{};
-    GetClassNameW(window, className, 256);
-    wchar_t title[512]{};
-    GetWindowTextW(window, title, 512);
-    RECT rect{};
-    if (!GetClientRect(window, &rect)) return TRUE;
-    int width = rect.right - rect.left;
-    int height = rect.bottom - rect.top;
-    if (width <= 0 || height <= 0) {
-        if (!GetWindowRect(window, &rect)) return TRUE;
-        width = rect.right - rect.left;
-        height = rect.bottom - rect.top;
-    }
-    const bool classMatch = _wcsicmp(className, context->config->windowClassName.c_str()) == 0 ||
-        (_wcsnicmp(className, L"Qt", 2) == 0 && wcsstr(className, L"QWindowOwnDC") != nullptr);
-    const bool titleMatch = !context->config->windowTitle.empty() && wcsstr(title, context->config->windowTitle.c_str()) != nullptr;
-    const bool bigEnough = width >= 500 && height >= 300;
-    if (!classMatch && !(titleMatch && bigEnough)) return TRUE;
-    context->windows->push_back({window, pid, className, width, height});
+    std::wstring className;
+    int width = 0;
+    int height = 0;
+    if (!DescribeLauncherWindow(window, *context->config, &className, &width, &height)) return TRUE;
+    context->windows->push_back({window, pid, std::move(className), width, height});
     return TRUE;
 }
 
@@ -929,24 +941,84 @@ private:
 
 class WindowSuppressor {
 public:
-    WindowSuppressor(HWND window, bool enabled) : window_(window), enabled_(enabled) {
+    WindowSuppressor(HWND initialWindow, std::unordered_set<DWORD> pids, const Configuration& config, bool enabled)
+        : pids_(std::move(pids)), config_(config), enabled_(enabled) {
         if (!enabled_) return;
-        ShowWindowAsync(window_, SW_HIDE);
-        thread_ = std::jthread([this](std::stop_token stop) {
-            while (!stop.stop_requested() && IsWindow(window_)) {
-                if (IsWindowVisible(window_)) ShowWindowAsync(window_, SW_HIDE);
-                std::this_thread::sleep_for(20ms);
+        active_.store(this, std::memory_order_release);
+        readyEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!readyEvent_) {
+            active_.store(nullptr, std::memory_order_release);
+            throw BridgeError(21, "Unable to initialize launcher window suppression");
+        }
+        if (initialWindow) HideWindow(initialWindow);
+        hookThread_ = std::jthread([this](std::stop_token) { RunHookThread(); });
+        WaitForSingleObject(readyEvent_, 10000);
+        pollThread_ = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                HideMatchingWindows();
+                std::this_thread::sleep_for(5ms);
             }
         });
     }
     ~WindowSuppressor() { Stop(); }
     void Stop() {
-        if (thread_.joinable()) { thread_.request_stop(); thread_.join(); }
+        if (!enabled_ || stopped_.exchange(true)) return;
+        if (pollThread_.joinable()) { pollThread_.request_stop(); pollThread_.join(); }
+        if (hookThread_.joinable()) {
+            const DWORD threadId = hookThreadId_.load();
+            if (threadId) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+            hookThread_.request_stop();
+            hookThread_.join();
+        }
+        active_.store(nullptr, std::memory_order_release);
+        if (readyEvent_) { CloseHandle(readyEvent_); readyEvent_ = nullptr; }
+        enabled_ = false;
     }
 private:
-    HWND window_ = nullptr;
+    static void HideWindow(HWND window) {
+        if (!window || !IsWindow(window) || !IsWindowVisible(window)) return;
+        ShowWindowAsync(window, SW_HIDE);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    }
+    void HideMatchingWindows() {
+        for (const auto& window : FindLauncherWindows(pids_, config_)) HideWindow(window.handle);
+    }
+    void OnWindowShown(HWND window) {
+        if (!enabled_ || !window) return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (!pids_.contains(pid)) return;
+        if (!DescribeLauncherWindow(window, config_, nullptr, nullptr, nullptr)) return;
+        HideWindow(window);
+    }
+    static void CALLBACK WinEventCallback(HWINEVENTHOOK, DWORD event, HWND window, LONG idObject, LONG idChild, DWORD, DWORD) {
+        if (event != EVENT_OBJECT_SHOW || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+        if (auto* self = active_.load(std::memory_order_acquire)) self->OnWindowShown(window);
+    }
+    void RunHookThread() {
+        MSG message{};
+        PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+        hookThreadId_.store(GetCurrentThreadId());
+        HWINEVENTHOOK hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, &WindowSuppressor::WinEventCallback,
+            0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if (readyEvent_) SetEvent(readyEvent_);
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (hook) UnhookWinEvent(hook);
+    }
+
+    static inline std::atomic<WindowSuppressor*> active_{nullptr};
+    std::unordered_set<DWORD> pids_;
+    Configuration config_;
     bool enabled_ = false;
-    std::jthread thread_;
+    std::atomic<bool> stopped_{false};
+    std::atomic<DWORD> hookThreadId_{0};
+    HANDLE readyEvent_ = nullptr;
+    std::jthread hookThread_;
+    std::jthread pollThread_;
 };
 
 bool PostMouseClick(HWND hwnd, int clientX, int clientY) {
@@ -1018,9 +1090,8 @@ void TerminateChildMonitors(const Configuration& config, DWORD launcherPid, Logg
     }
 }
 
-void CloseStartedLauncher(const Configuration& config, const WindowInfo& window, ProcessHandle& launcher, Logger& log) {
+void CloseStartedLauncher(const Configuration& config, const std::unordered_set<DWORD>& launcherPids, ProcessHandle& launcher, Logger& log, bool immediate) {
     if (!config.closeAfterGame || !launcher.process) return;
-    log.Info(L"launcher.close_requested", L"pid=" + std::to_wstring(launcher.pid) + L" gracefulTimeoutSeconds=" + std::to_wstring(config.gracefulCloseSeconds));
     if (WaitForSingleObject(launcher.process, 0) == WAIT_OBJECT_0) {
         DWORD exitCode = 0;
         GetExitCodeProcess(launcher.process, &exitCode);
@@ -1028,8 +1099,30 @@ void CloseStartedLauncher(const Configuration& config, const WindowInfo& window,
         TerminateChildMonitors(config, launcher.pid, log);
         return;
     }
-    PostMessageW(window.handle, WM_CLOSE, 0, 0);
-    const DWORD result = WaitForSingleObject(launcher.process, static_cast<DWORD>(config.gracefulCloseSeconds * 1000));
+    if (immediate && config.forceTerminateAfterTimeout) {
+        log.Info(L"launcher.close_requested", L"pid=" + std::to_wstring(launcher.pid) + L" immediate=true");
+        // The official launcher restores its main window as soon as the game exits.
+        // Terminate it while hidden so that window never flashes on screen.
+        if (!TerminateProcess(launcher.process, 0)) throw BridgeError(20, "Unable to terminate the bridge-started launcher: " + Utf8(Win32Message()));
+        WaitForSingleObject(launcher.process, 5000);
+        log.Info(L"launcher.closed", L"mode=forced_immediate pid=" + std::to_wstring(launcher.pid));
+        TerminateChildMonitors(config, launcher.pid, log);
+        return;
+    }
+    log.Info(L"launcher.close_requested", L"pid=" + std::to_wstring(launcher.pid) + L" gracefulTimeoutSeconds=" + std::to_wstring(config.gracefulCloseSeconds));
+    auto windows = FindLauncherWindows(launcherPids, config);
+    HWND target = nullptr;
+    if (!windows.empty()) {
+        target = std::max_element(windows.begin(), windows.end(), [](const WindowInfo& a, const WindowInfo& b) {
+            return a.width * a.height < b.width * b.height;
+        })->handle;
+    }
+    if (!target && !config.forceTerminateAfterTimeout) {
+        log.Info(L"launcher.close_timeout", L"official launcher window not found; force termination disabled");
+        return;
+    }
+    if (target) PostMessageW(target, WM_CLOSE, 0, 0);
+    const DWORD result = target ? WaitForSingleObject(launcher.process, static_cast<DWORD>(config.gracefulCloseSeconds * 1000)) : WAIT_TIMEOUT;
     if (result == WAIT_OBJECT_0) {
         DWORD exitCode = 0;
         GetExitCodeProcess(launcher.process, &exitCode);
@@ -1159,7 +1252,7 @@ int Run(const Options& options, const Configuration& config, const Installation&
     LauncherFailureRecovery recovery(launcherPids, installation.launcher, config, log);
     const WindowInfo window = WaitForWindow(launcherPids, startedLauncher.process ? &startedLauncher : nullptr, config);
     launcherPids.insert(window.pid);
-    WindowSuppressor suppressor(window.handle, config.suppressWindow);
+    WindowSuppressor suppressor(window.handle, launcherPids, config, config.suppressWindow);
     log.Info(L"launcher.window", L"pid=" + std::to_wstring(window.pid) + L" class=" + window.className +
         L" client=" + std::to_wstring(window.width) + L"x" + std::to_wstring(window.height) +
         L" hidden=" + (config.suppressWindow ? L"true" : L"false"));
@@ -1277,7 +1370,22 @@ int Run(const Options& options, const Configuration& config, const Installation&
     ProcessHandle gameHandle(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, games.front()), games.front());
     std::optional<std::chrono::steady_clock::time_point> absentSince;
     auto nextHeartbeat = std::chrono::steady_clock::time_point{};
+    bool launcherCloseStarted = false;
+    auto closeLauncher = [&](bool immediate) {
+        if (launcherCloseStarted) return;
+        launcherCloseStarted = true;
+        CloseStartedLauncher(config, launcherPids, startedLauncher, log, immediate);
+    };
     while (true) {
+        DWORD waitResult = WAIT_TIMEOUT;
+        if (gameHandle.process) waitResult = WaitForSingleObject(gameHandle.process, static_cast<DWORD>(config.pollMilliseconds));
+        else Sleep(config.pollMilliseconds);
+        if (waitResult == WAIT_OBJECT_0) {
+            // Do not wait for the exit debounce here: the official launcher restores
+            // its main window immediately when the game process exits.
+            closeLauncher(true);
+            Sleep(config.pollMilliseconds);
+        }
         auto current = MatchingProcesses(config.gameProcessName, installation.game);
         std::erase_if(current, [&](DWORD id) { return baseline.contains(id); });
         if (!current.empty()) absentSince.reset();
@@ -1287,11 +1395,10 @@ int Run(const Options& options, const Configuration& config, const Installation&
             log.Debug(L"game.heartbeat", current.empty() ? L"game temporarily absent" : L"pid=" + std::to_wstring(current.front()));
             nextHeartbeat = std::chrono::steady_clock::now() + 60s;
         }
-        Sleep(config.pollMilliseconds);
     }
     DWORD gameExitCode = STILL_ACTIVE;
     if (gameHandle.process) { GetExitCodeProcess(gameHandle.process, &gameExitCode); }
-    CloseStartedLauncher(config, window, startedLauncher, log);
+    closeLauncher(false);
     suppressor.Stop();
     const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - bridgeStarted).count();
     log.Info(L"bridge.complete", L"game exited; gameExitCode=" + (gameExitCode == STILL_ACTIVE ? L"unavailable" : std::to_wstring(gameExitCode)) +
