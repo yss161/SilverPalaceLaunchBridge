@@ -399,7 +399,7 @@ struct Configuration {
     std::wstring monitorProcessName = L"SilverPalaceMonitorCN.exe";
     int searchDepth = 8;
     std::vector<std::wstring> excludedDirectories{L"Backup", L"Backups", L"Download", L"Downloads", L"Temp", L"Tmp", L"Cache", L"Caches", L"Patch", L"BinPatch", L"$RECYCLE.BIN", L"System Volume Information"};
-    std::wstring windowClassName = L"SilverPlaceLauncher";
+    std::wstring windowClassName = L"Qt693QWindowOwnDCIcon";
     std::wstring windowTitle = L"白银之城";
     std::wstring statusButtonClassName = L"GameStatusButton";
     std::vector<std::wstring> readyTexts{L"开始游戏"};
@@ -869,7 +869,8 @@ BOOL CALLBACK CollectWindowsCallback(HWND window, LPARAM parameter) {
         width = rect.right - rect.left;
         height = rect.bottom - rect.top;
     }
-    const bool classMatch = _wcsicmp(className, context->config->windowClassName.c_str()) == 0;
+    const bool classMatch = _wcsicmp(className, context->config->windowClassName.c_str()) == 0 ||
+        (_wcsnicmp(className, L"Qt", 2) == 0 && wcsstr(className, L"QWindowOwnDC") != nullptr);
     const bool titleMatch = !context->config->windowTitle.empty() && wcsstr(title, context->config->windowTitle.c_str()) != nullptr;
     const bool bigEnough = width >= 500 && height >= 300;
     if (!classMatch && !(titleMatch && bigEnough)) return TRUE;

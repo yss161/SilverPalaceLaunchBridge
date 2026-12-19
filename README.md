@@ -40,7 +40,7 @@ SilverPalaceLaunchBridge.exe --validate [--install-root <目录>] [--config <ini
 ## 工作原理
 
 1. 从 EXE 所在目录向上查找安装根目录（包含版本目录与 `Silver Palace` 游戏目录），选择版本号最高的 `*\SilverPalaceLauncherCN.exe` 作为官方启动器。
-2. 以隐藏方式启动官方启动器，并用后台线程持续抑制主窗口（类名 `SilverPlaceLauncher`，标题“白银之城”）显示。
+2. 以隐藏方式启动官方启动器，并用后台线程持续抑制主窗口（Win32 类名 `Qt693QWindowOwnDCIcon`，也会匹配 `Qt*QWindowOwnDC*` 以及标题“白银之城”）显示。
 3. 通过 Windows UI Automation 读取开始按钮控件（类名 `GameStatusButton`）的状态：
    - 文案为“开始游戏”且按钮可用：向启动器窗口发送鼠标消息点击按钮。
    - 文案包含更新/下载/暂停/校验等关键词并持续约 2.5 秒：恢复启动器窗口，提示先在官方启动器中完成更新，然后退出。
