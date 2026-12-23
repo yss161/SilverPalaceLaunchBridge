@@ -38,11 +38,14 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 constexpr wchar_t ProductName[] = L"SilverPalaceLaunchBridge";
-constexpr wchar_t BridgeVersion[] = L"1.0.1";
+constexpr wchar_t BridgeVersion[] = L"1.1.0";
 constexpr wchar_t ConfigFileName[] = L"SilverPalaceLaunchBridge.ini";
 constexpr wchar_t LogDirectoryName[] = L"SilverPalaceLaunchBridge-log";
 constexpr wchar_t LogFileName[] = L"SilverPalaceLaunchBridge.log";
 constexpr int LogRetentionDays = 7;
+constexpr int LogRetentionIntervalSeconds = 3600;
+
+std::wstring QuoteArgument(const std::wstring& value);
 
 class BridgeError : public std::runtime_error {
 public:
@@ -175,22 +178,73 @@ std::wstring StackTrace() {
     return result;
 }
 
+std::wstring MakeRunId() {
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    uint64_t value = static_cast<uint64_t>(GetTickCount64());
+    value ^= static_cast<uint64_t>(counter.QuadPart) << 17;
+    value ^= static_cast<uint64_t>(GetCurrentProcessId()) << 40;
+    wchar_t buffer[32]{};
+    std::swprintf(buffer, std::size(buffer), L"%012llx", static_cast<unsigned long long>(value & 0xFFFFFFFFFFFFULL));
+    return buffer;
+}
+
+std::wstring WindowsVersionString() {
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof(info);
+    bool ok = false;
+    if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+        const auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+        if (fn && fn(&info) == 0) ok = true;
+    }
+    if (!ok) {
+        info.dwOSVersionInfoSize = sizeof(info);
+        ok = GetVersionExW(&info) != FALSE;
+    }
+    if (!ok) return L"unknown";
+    return L"Windows " + std::to_wstring(info.dwMajorVersion) + L"." + std::to_wstring(info.dwMinorVersion) +
+        L"." + std::to_wstring(info.dwBuildNumber);
+}
+
+std::wstring ArchitectureString() {
+    SYSTEM_INFO info{};
+    GetNativeSystemInfo(&info);
+    switch (info.wProcessorArchitecture) {
+    case PROCESSOR_ARCHITECTURE_AMD64: return L"x64";
+    case PROCESSOR_ARCHITECTURE_ARM64: return L"arm64";
+    case PROCESSOR_ARCHITECTURE_INTEL: return L"x86";
+    default: return L"unknown";
+    }
+}
+
+bool IsProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = sizeof(elevation);
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, size, &size);
+    CloseHandle(token);
+    return ok && elevation.TokenIsElevated != 0;
+}
+
 class Logger {
 public:
-    Logger() {
+    Logger() : runId_(MakeRunId()), pid_(GetCurrentProcessId()), lastRetention_(std::time(nullptr)) {
         const auto exeDir = ExecutableDirectory();
         directory_ = exeDir / LogDirectoryName;
         path_ = directory_ / LogFileName;
         std::error_code ec;
         fs::create_directories(directory_, ec);
-        if (ec) throw BridgeError(21, "Unable to create log directory: " + Utf8(directory_.wstring()) + " (" + Utf8(Widen(ec.message())) + ")");
+        if (ec) throw BridgeError(21, std::string("Unable to create log directory: ") + Utf8(directory_.wstring()) + " (" + Utf8(Widen(ec.message())) + ")");
         ApplyRetention();
         std::ofstream probe(path_, std::ios::app);
         if (!probe) throw BridgeError(21, "Unable to open log file: " + Utf8(path_.wstring()));
     }
 
     const fs::path& path() const { return path_; }
-    void Info(const std::wstring& event, const std::wstring& fields = {}) { Write(L"INFO ", event, fields); }
+    const std::wstring& runId() const { return runId_; }
+    void Info(const std::wstring& event, const std::wstring& fields = {}) { Write(L"INFO", event, fields); }
     void Debug(const std::wstring& event, const std::wstring& fields = {}) { Write(L"DEBUG", event, fields); }
     void Error(const std::wstring& event, const std::wstring& fields = {}) { Write(L"ERROR", event, fields); }
 
@@ -198,15 +252,24 @@ private:
     static std::string TimestampPrefix() {
         SYSTEMTIME now{};
         GetLocalTime(&now);
-        char buffer[32]{};
-        std::snprintf(buffer, sizeof(buffer), "[%04u-%02u-%02uT%02u:%02u:%02u]",
-            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+        TIME_ZONE_INFORMATION zone{};
+        const DWORD zoneId = GetTimeZoneInformation(&zone);
+        LONG bias = zone.Bias;
+        if (zoneId == TIME_ZONE_ID_DAYLIGHT) bias += zone.DaylightBias;
+        else bias += zone.StandardBias;
+        const LONG offsetMinutes = -bias;
+        const wchar_t sign = offsetMinutes >= 0 ? L'+' : L'-';
+        const LONG absoluteMinutes = offsetMinutes >= 0 ? offsetMinutes : -offsetMinutes;
+        char buffer[48]{};
+        std::snprintf(buffer, sizeof(buffer), "[%04u-%02u-%02uT%02u:%02u:%02u%c%02ld:%02ld]",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+            sign, static_cast<long>(absoluteMinutes / 60), static_cast<long>(absoluteMinutes % 60));
         return buffer;
     }
 
     static std::optional<std::time_t> ParseTimestamp(const std::string& line) {
         int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-        if (std::sscanf(line.c_str(), "[%4d-%2d-%2dT%2d:%2d:%2d]", &year, &month, &day, &hour, &minute, &second) != 6) return std::nullopt;
+        if (std::sscanf(line.c_str(), "[%4d-%2d-%2dT%2d:%2d:%2d", &year, &month, &day, &hour, &minute, &second) != 6) return std::nullopt;
         std::tm value{};
         value.tm_year = year - 1900;
         value.tm_mon = month - 1;
@@ -239,9 +302,15 @@ private:
     }
 
     void Write(const std::wstring& level, const std::wstring& event, const std::wstring& fields) {
+        const auto now = std::time(nullptr);
+        if (lastRetention_ != 0 && now - lastRetention_ >= LogRetentionIntervalSeconds) {
+            ApplyRetention();
+            lastRetention_ = now;
+        }
         std::ofstream output(path_, std::ios::binary | std::ios::app);
         if (!output) throw BridgeError(21, "Unable to write log file: " + Utf8(path_.wstring()));
-        std::string line = TimestampPrefix() + " [" + Utf8(level) + "] " + Utf8(event);
+        const std::wstring prefix = Widen(TimestampPrefix()) + L" [run=" + runId_ + L" pid=" + std::to_wstring(pid_) + L"] [" + level + L"] " + event;
+        std::string line = Utf8(prefix);
         if (!fields.empty()) line += " " + Utf8(fields);
         output << line << '\n';
         if (!output) throw BridgeError(21, "Unable to write log file: " + Utf8(path_.wstring()));
@@ -249,13 +318,19 @@ private:
 
     fs::path directory_;
     fs::path path_;
+    std::wstring runId_;
+    DWORD pid_ = 0;
+    std::time_t lastRetention_ = 0;
 };
 
 struct Options {
     bool noDialog = false;
     bool validate = false;
     bool help = false;
+    bool noElevate = false;
+    bool selfTest = false;
     bool steamCommandTailIgnored = false;
+    DWORD elevationParentPid = 0;
     fs::path installRoot;
     fs::path configPath;
     std::vector<std::wstring> ignoredArguments;
@@ -308,7 +383,23 @@ Options ParseOptions() {
         }
         if (arg == L"--no-dialog") { options.noDialog = true; continue; }
         if (arg == L"--validate") { options.validate = true; continue; }
+        if (arg == L"--no-elevate") { options.noElevate = true; continue; }
+        if (arg == L"--self-test") { options.selfTest = true; continue; }
         if (arg == L"--help" || arg == L"-h" || arg == L"/?") { options.help = true; continue; }
+        if (arg == L"--elevation-parent") {
+            if (i + 1 >= argc) { LocalFree(argv); throw BridgeError(2, "Missing value for --elevation-parent"); }
+            wchar_t* end = nullptr;
+            const unsigned long value = wcstoul(argv[++i], &end, 10);
+            if (end && *end == L'\0') options.elevationParentPid = static_cast<DWORD>(value);
+            continue;
+        }
+        if (arg.starts_with(L"--elevation-parent=")) {
+            const std::wstring value = arg.substr(std::wstring(L"--elevation-parent=").size());
+            wchar_t* end = nullptr;
+            const unsigned long parsed = wcstoul(value.c_str(), &end, 10);
+            if (end && *end == L'\0') options.elevationParentPid = static_cast<DWORD>(parsed);
+            continue;
+        }
         if (arg == L"--install-root" || arg == L"--config") {
             if (i + 1 >= argc) { LocalFree(argv); throw BridgeError(2, "Missing value for " + Utf8(arg)); }
             const std::wstring value = argv[++i];
@@ -394,6 +485,7 @@ struct Configuration {
     fs::path file;
     fs::path installRoot;
     std::wstring launcherPath;
+    std::wstring launcherArguments;
     std::vector<std::wstring> gameCandidates{L"Silver Palace\\SilverPalace\\Binaries\\Win64\\SilverPalaceClient-Win64-Shipping.exe"};
     std::wstring launcherFileName = L"SilverPalaceLauncherCN.exe";
     std::wstring gameProcessName = L"SilverPalaceClient-Win64-Shipping.exe";
@@ -405,12 +497,14 @@ struct Configuration {
     std::wstring statusButtonClassName = L"GameStatusButton";
     std::vector<std::wstring> readyTexts{L"开始游戏"};
     std::vector<std::wstring> updateKeywords{L"更新", L"下载", L"暂停", L"继续", L"修复", L"解压", L"安装", L"%"};
+    std::vector<std::wstring> loginKeywords{L"请登录", L"扫码登录", L"账号登录", L"密码登录", L"登录已失效", L"登录过期", L"重新登录"};
     double fallbackClickX = 0.86;
     double fallbackClickY = 0.80;
     int fallbackOnUiUnavailableSeconds = 0;
     bool startHidden = true;
     bool suppressWindow = true;
     bool closeAfterGame = true;
+    std::wstring closeMode = L"immediate";
     bool forceTerminateAfterTimeout = true;
     int gracefulCloseSeconds = 3;
     int windowTimeoutSeconds = 45;
@@ -419,9 +513,47 @@ struct Configuration {
     int exitDebounceSeconds = 3;
     int pollMilliseconds = 250;
     int triggerDelayMilliseconds = 300;
-    int clickRetryCount = 3;
+    int clickRetryCount = 1;
     int clickWaitSeconds = 8;
     int updateConfirmMilliseconds = 2500;
+
+    std::wstring Describe() const {
+        auto flag = [](bool value) { return value ? L"1" : L"0"; };
+        std::wostringstream out;
+        out << L"installRoot=" << (installRoot.empty() ? L"<auto>" : installRoot.wstring())
+            << L" launcherPath=" << (launcherPath.empty() ? L"<auto>" : launcherPath)
+            << L" launcherArguments=" << (launcherArguments.empty() ? L"<empty>" : launcherArguments)
+            << L" gameCandidates=" << JoinW(gameCandidates, L",")
+            << L" launcherFileName=" << launcherFileName
+            << L" gameProcessName=" << gameProcessName
+            << L" monitorProcessName=" << monitorProcessName
+            << L" searchDepth=" << searchDepth
+            << L" excludedDirectories=" << JoinW(excludedDirectories, L",")
+            << L" windowClassName=" << windowClassName
+            << L" windowTitle=" << windowTitle
+            << L" statusButtonClassName=" << statusButtonClassName
+            << L" readyTexts=" << JoinW(readyTexts, L",")
+            << L" updateKeywords=" << JoinW(updateKeywords, L",")
+            << L" loginKeywords=" << JoinW(loginKeywords, L",")
+            << L" fallbackClick=" << fallbackClickX << L"," << fallbackClickY
+            << L" fallbackOnUiUnavailableSeconds=" << fallbackOnUiUnavailableSeconds
+            << L" startHidden=" << flag(startHidden)
+            << L" suppressWindow=" << flag(suppressWindow)
+            << L" closeAfterGame=" << flag(closeAfterGame)
+            << L" closeMode=" << closeMode
+            << L" forceTerminateAfterTimeout=" << flag(forceTerminateAfterTimeout)
+            << L" gracefulCloseSeconds=" << gracefulCloseSeconds
+            << L" windowTimeoutSeconds=" << windowTimeoutSeconds
+            << L" readyTimeoutSeconds=" << readyTimeoutSeconds
+            << L" gameStartupTimeoutSeconds=" << gameStartupTimeoutSeconds
+            << L" exitDebounceSeconds=" << exitDebounceSeconds
+            << L" pollMilliseconds=" << pollMilliseconds
+            << L" triggerDelayMilliseconds=" << triggerDelayMilliseconds
+            << L" clickRetryCount=" << clickRetryCount
+            << L" clickWaitSeconds=" << clickWaitSeconds
+            << L" updateConfirmMilliseconds=" << updateConfirmMilliseconds;
+        return out.str();
+    }
 
     static Configuration Load(const Options& options) {
         Configuration config;
@@ -466,6 +598,7 @@ struct Configuration {
             config.installRoot = root;
         }
         config.launcherPath = getString(L"Paths", L"LauncherPath", L"");
+        config.launcherArguments = getString(L"Paths", L"LauncherArguments", L"");
         config.gameCandidates = getList(L"Paths", L"GameCandidates", config.gameCandidates);
         config.launcherFileName = getString(L"Paths", L"LauncherFileName", config.launcherFileName);
         config.gameProcessName = getString(L"Paths", L"GameProcessName", config.gameProcessName);
@@ -481,6 +614,7 @@ struct Configuration {
         config.statusButtonClassName = getString(L"Launcher", L"StatusButtonClassName", config.statusButtonClassName);
         config.readyTexts = getList(L"Launcher", L"ReadyButtonTexts", config.readyTexts);
         config.updateKeywords = getList(L"Launcher", L"UpdateKeywords", config.updateKeywords);
+        config.loginKeywords = getList(L"Launcher", L"LoginKeywords", config.loginKeywords);
         const auto ratioX = getString(L"Launcher", L"FallbackClickXRatio", L"");
         if (!ratioX.empty()) config.fallbackClickX = ParseRatioValue(ratioX, L"Launcher.FallbackClickXRatio");
         const auto ratioY = getString(L"Launcher", L"FallbackClickYRatio", L"");
@@ -490,6 +624,10 @@ struct Configuration {
         config.startHidden = getBool(L"Behavior", L"StartHidden", config.startHidden);
         config.suppressWindow = getBool(L"Behavior", L"SuppressWindow", config.suppressWindow);
         config.closeAfterGame = getBool(L"Behavior", L"CloseAfterGame", config.closeAfterGame);
+        const auto closeMode = ToLower(getString(L"Behavior", L"CloseMode", config.closeMode));
+        if (closeMode != L"immediate" && closeMode != L"graceful")
+            throw BridgeError(2, "Configuration value for Behavior.CloseMode must be immediate or graceful");
+        config.closeMode = closeMode;
         config.forceTerminateAfterTimeout = getBool(L"Behavior", L"ForceTerminateAfterTimeout", config.forceTerminateAfterTimeout);
         config.gracefulCloseSeconds = getInt(L"Behavior", L"GracefulCloseSeconds", config.gracefulCloseSeconds, 1, 60);
 
@@ -506,26 +644,49 @@ struct Configuration {
     }
 };
 
+uint64_t QueryProcessCreationTime(HANDLE process) {
+    if (!process) return 0;
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(process, &creation, &exit, &kernel, &user)) return 0;
+    ULARGE_INTEGER value{};
+    value.LowPart = creation.dwLowDateTime;
+    value.HighPart = creation.dwHighDateTime;
+    return value.QuadPart;
+}
+
 struct ProcessHandle {
     HANDLE process = nullptr;
     DWORD pid = 0;
+    uint64_t creationTime = 0;
     ProcessHandle() = default;
-    ProcessHandle(HANDLE handle, DWORD id) : process(handle), pid(id) {}
+    ProcessHandle(HANDLE handle, DWORD id) : process(handle), pid(id), creationTime(QueryProcessCreationTime(handle)) {}
     ProcessHandle(const ProcessHandle&) = delete;
     ProcessHandle& operator=(const ProcessHandle&) = delete;
-    ProcessHandle(ProcessHandle&& other) noexcept : process(other.process), pid(other.pid) { other.process = nullptr; other.pid = 0; }
+    ProcessHandle(ProcessHandle&& other) noexcept : process(other.process), pid(other.pid), creationTime(other.creationTime) { other.process = nullptr; other.pid = 0; other.creationTime = 0; }
     ProcessHandle& operator=(ProcessHandle&& other) noexcept {
         if (this != &other) {
             if (process) CloseHandle(process);
             process = other.process;
             pid = other.pid;
+            creationTime = other.creationTime;
             other.process = nullptr;
             other.pid = 0;
+            other.creationTime = 0;
         }
         return *this;
     }
     ~ProcessHandle() { if (process) CloseHandle(process); }
 };
+
+bool ProcessMatchesIdentity(const ProcessHandle& process, const fs::path& expectedPath) {
+    if (!process.process) return false;
+    std::wstring buffer(32768, L'\0');
+    DWORD size = static_cast<DWORD>(buffer.size());
+    if (!QueryFullProcessImageNameW(process.process, 0, buffer.data(), &size)) return false;
+    buffer.resize(size);
+    if (_wcsicmp(Canonical(fs::path(buffer)).c_str(), Canonical(expectedPath).c_str()) != 0) return false;
+    return process.creationTime != 0 && QueryProcessCreationTime(process.process) == process.creationTime;
+}
 
 std::optional<fs::path> ProcessPath(DWORD pid) {
     ProcessHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), pid);
@@ -585,6 +746,49 @@ ProcessHandle StartProcess(const fs::path& executable, const std::wstring& argum
     return ProcessHandle(info.hProcess, info.dwProcessId);
 }
 
+int RunElevatedAndWait(const Options& options) {
+    const fs::path executable = ExecutablePath();
+    const fs::path directory = executable.parent_path();
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        if (!options.noDialog) MessageBoxW(nullptr, L"无法解析命令行，无法以管理员身份重新启动。", ProductName, MB_OK | MB_ICONERROR);
+        return 2;
+    }
+    std::wstring parameters;
+    for (int i = 1; i < argc; ++i) {
+        if (!parameters.empty()) parameters += L' ';
+        parameters += QuoteArgument(argv[i]);
+    }
+    LocalFree(argv);
+    if (!parameters.empty()) parameters += L' ';
+    parameters += L"--elevation-parent=" + std::to_wstring(GetCurrentProcessId());
+
+    SHELLEXECUTEINFOW info{sizeof(info)};
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = L"runas";
+    info.lpFile = executable.c_str();
+    info.lpParameters = parameters.c_str();
+    info.lpDirectory = directory.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info)) {
+        const DWORD error = GetLastError();
+        if (!options.noDialog) {
+            const std::wstring message = error == ERROR_CANCELLED
+                ? L"需要管理员权限才能操作官方启动器。已取消提权，桥接器未启动。"
+                : L"无法以管理员身份重新启动桥接器：" + Win32Message(error);
+            MessageBoxW(nullptr, message.c_str(), ProductName, MB_OK | MB_ICONERROR);
+        }
+        return 5;
+    }
+    if (!info.hProcess) return 5;
+    WaitForSingleObject(info.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(info.hProcess, &exitCode);
+    CloseHandle(info.hProcess);
+    return static_cast<int>(exitCode);
+}
+
 bool ParseVersionFolder(const std::wstring& name, std::vector<long long>& parts) {
     parts.clear();
     if (name.empty()) return false;
@@ -601,17 +805,23 @@ bool ParseVersionFolder(const std::wstring& name, std::vector<long long>& parts)
     return !parts.empty();
 }
 
+int CompareVersionParts(const std::vector<long long>& a, const std::vector<long long>& b) {
+    const size_t count = std::max(a.size(), b.size());
+    for (size_t i = 0; i < count; ++i) {
+        const long long av = i < a.size() ? a[i] : 0;
+        const long long bv = i < b.size() ? b[i] : 0;
+        if (av != bv) return av < bv ? -1 : 1;
+    }
+    return 0;
+}
+
 bool VersionFolderGreater(const std::wstring& left, const std::wstring& right) {
     std::vector<long long> a, b;
     const bool aOk = ParseVersionFolder(left, a);
     const bool bOk = ParseVersionFolder(right, b);
     if (aOk && bOk) {
-        const size_t count = std::max(a.size(), b.size());
-        for (size_t i = 0; i < count; ++i) {
-            const long long av = i < a.size() ? a[i] : 0;
-            const long long bv = i < b.size() ? b[i] : 0;
-            if (av != bv) return av > bv;
-        }
+        const int compared = CompareVersionParts(a, b);
+        if (compared != 0) return compared > 0;
         return _wcsicmp(left.c_str(), right.c_str()) > 0;
     }
     if (aOk != bOk) return aOk;
@@ -633,9 +843,9 @@ std::optional<fs::path> FindLauncher(const fs::path& root, const Configuration& 
             throw BridgeError(5, "Configured launcher path is invalid: " + Utf8(candidate.wstring()));
         return candidate;
     }
+    struct Candidate { std::wstring folder; fs::path path; std::vector<long long> version; };
+    std::vector<Candidate> candidates;
     std::error_code ec;
-    std::optional<fs::path> best;
-    std::wstring bestFolder;
     for (const auto& entry : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
         if (ec) break;
         std::error_code typeEc;
@@ -644,13 +854,32 @@ std::optional<fs::path> FindLauncher(const fs::path& root, const Configuration& 
         if (IsExcludedDirectory(folderName, config)) continue;
         const auto candidate = entry.path() / config.launcherFileName;
         if (!FileExistsNonEmpty(candidate)) continue;
-        if (!best || VersionFolderGreater(folderName, bestFolder)) {
-            best = Canonical(candidate);
-            bestFolder = folderName;
+        Candidate item{folderName, Canonical(candidate), {}};
+        if (IsPathInside(root, item.path)) candidates.push_back(std::move(item));
+    }
+    if (candidates.empty()) return std::nullopt;
+    if (candidates.size() == 1) return candidates.front().path;
+    for (auto& item : candidates) {
+        if (!ParseVersionFolder(item.folder, item.version)) {
+            std::vector<std::wstring> paths;
+            for (const auto& candidate : candidates) paths.push_back(candidate.path.wstring());
+            throw BridgeError(5, "Multiple official launcher candidates found under installation root: " + Utf8(JoinW(paths)));
         }
     }
-    if (best && IsPathInside(root, *best)) return best;
-    return std::nullopt;
+    size_t best = 0;
+    for (size_t i = 1; i < candidates.size(); ++i) {
+        if (CompareVersionParts(candidates[i].version, candidates[best].version) > 0) best = i;
+    }
+    size_t equalBest = 0;
+    for (const auto& item : candidates) {
+        if (CompareVersionParts(item.version, candidates[best].version) == 0) ++equalBest;
+    }
+    if (equalBest != 1) {
+        std::vector<std::wstring> paths;
+        for (const auto& candidate : candidates) paths.push_back(candidate.path.wstring());
+        throw BridgeError(5, "Multiple official launcher candidates found under installation root: " + Utf8(JoinW(paths)));
+    }
+    return candidates[best].path;
 }
 
 std::optional<fs::path> FindGameBounded(const fs::path& root, const Configuration& config) {
@@ -678,7 +907,15 @@ std::optional<fs::path> FindGameBounded(const fs::path& root, const Configuratio
         }
     }
     std::sort(matches.begin(), matches.end());
-    for (const auto& match : matches) if (IsPathInside(root, match)) return match;
+    matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
+    std::vector<fs::path> inside;
+    for (const auto& match : matches) if (IsPathInside(root, match)) inside.push_back(match);
+    if (inside.size() > 1) {
+        std::vector<std::wstring> paths;
+        for (const auto& match : inside) paths.push_back(match.wstring());
+        throw BridgeError(5, "Multiple game executable candidates found under installation root: " + Utf8(JoinW(paths)));
+    }
+    if (inside.size() == 1) return inside.front();
     return std::nullopt;
 }
 
@@ -847,6 +1084,83 @@ bool ContainsUpdateKeyword(const std::wstring& text, const Configuration& config
         if (!keyword.empty() && text.find(keyword) != std::wstring::npos) { matched = keyword; return true; }
     }
     return false;
+}
+
+bool ContainsAnyKeyword(const std::wstring& text, const std::vector<std::wstring>& keywords, std::wstring& matched) {
+    for (const auto& keyword : keywords) {
+        if (!keyword.empty() && text.find(keyword) != std::wstring::npos) { matched = keyword; return true; }
+    }
+    return false;
+}
+
+enum class LauncherDecision { Wait, Ready, UpdateRequired, LoginRequired, UiUnavailableFallback };
+
+struct LauncherDecisionResult {
+    LauncherDecision decision = LauncherDecision::Wait;
+    std::wstring detail;
+};
+
+class LauncherStateMachine {
+public:
+    explicit LauncherStateMachine(const Configuration& config) : config_(config) {}
+
+    LauncherDecisionResult Evaluate(const UiState& state, std::chrono::steady_clock::time_point now) {
+        if (state.buttonFound) {
+            uiUnavailableSince_.reset();
+            std::wstring matched;
+            if (IsReadyText(state.text, config_, matched)) {
+                updateSince_.reset();
+                loginSince_.reset();
+                if (state.buttonEnabled) return {LauncherDecision::Ready, matched};
+                return {LauncherDecision::Wait, L"ready_disabled"};
+            }
+            if (ContainsUpdateKeyword(state.text, config_, matched)) {
+                loginSince_.reset();
+                if (!updateSince_) updateSince_ = now;
+                if (now - *updateSince_ >= std::chrono::milliseconds(config_.updateConfirmMilliseconds))
+                    return {LauncherDecision::UpdateRequired, matched};
+                return {LauncherDecision::Wait, L"update_pending"};
+            }
+            if (ContainsAnyKeyword(state.text, config_.loginKeywords, matched)) {
+                updateSince_.reset();
+                if (!loginSince_) loginSince_ = now;
+                if (now - *loginSince_ >= std::chrono::milliseconds(config_.updateConfirmMilliseconds))
+                    return {LauncherDecision::LoginRequired, matched};
+                return {LauncherDecision::Wait, L"login_pending"};
+            }
+            updateSince_.reset();
+            loginSince_.reset();
+            return {LauncherDecision::Wait, L"status_wait"};
+        }
+        updateSince_.reset();
+        loginSince_.reset();
+        if (!uiUnavailableSince_) uiUnavailableSince_ = now;
+        if (config_.fallbackOnUiUnavailableSeconds > 0 &&
+            now - *uiUnavailableSince_ >= std::chrono::seconds(config_.fallbackOnUiUnavailableSeconds))
+            return {LauncherDecision::UiUnavailableFallback, L"ui_unavailable"};
+        return {LauncherDecision::Wait, L"ui_unavailable_wait"};
+    }
+
+private:
+    const Configuration& config_;
+    std::optional<std::chrono::steady_clock::time_point> updateSince_;
+    std::optional<std::chrono::steady_clock::time_point> loginSince_;
+    std::optional<std::chrono::steady_clock::time_point> uiUnavailableSince_;
+};
+
+bool UpdateExitDebounce(bool gameRunning, std::optional<std::chrono::steady_clock::time_point>& absentSince,
+    std::chrono::steady_clock::time_point now, int debounceSeconds) {
+    if (gameRunning) {
+        absentSince.reset();
+        return false;
+    }
+    if (!absentSince) absentSince = now;
+    return now - *absentSince >= std::chrono::seconds(debounceSeconds);
+}
+
+std::vector<DWORD> ExcludeBaseline(std::vector<DWORD> ids, const std::unordered_set<DWORD>& baseline) {
+    std::erase_if(ids, [&](DWORD id) { return baseline.contains(id); });
+    return ids;
 }
 
 struct WindowInfo { HWND handle = nullptr; DWORD pid = 0; std::wstring className; int width = 0; int height = 0; };
@@ -1058,8 +1372,7 @@ bool ClickRelative(HWND hwnd, double xRatio, double yRatio) {
 std::vector<DWORD> WaitForGame(const Installation& installation, const Configuration& config, const std::unordered_set<DWORD>& baseline, int timeoutSeconds) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
     while (std::chrono::steady_clock::now() < deadline) {
-        auto ids = MatchingProcesses(config.gameProcessName, installation.game);
-        std::erase_if(ids, [&](DWORD id) { return baseline.contains(id); });
+        auto ids = ExcludeBaseline(MatchingProcesses(config.gameProcessName, installation.game), baseline);
         if (!ids.empty()) return ids;
         Sleep(config.pollMilliseconds);
     }
@@ -1082,32 +1395,51 @@ void TerminateChildMonitors(const Configuration& config, DWORD launcherPid, Logg
     } while (Process32NextW(snapshot, &entry));
     CloseHandle(snapshot);
     for (DWORD pid : children) {
+        const auto path = ProcessPath(pid);
+        if (!path || _wcsicmp(path->filename().c_str(), config.monitorProcessName.c_str()) != 0) continue;
         ProcessHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid), pid);
         if (!process.process) continue;
         TerminateProcess(process.process, 0);
         WaitForSingleObject(process.process, 2000);
-        log.Info(L"launcher.monitor_closed", L"pid=" + std::to_wstring(pid));
+        log.Info(L"launcher.monitor_closed", L"pid=" + std::to_wstring(pid) + L" path=" + path->wstring());
     }
 }
 
-void CloseStartedLauncher(const Configuration& config, const std::unordered_set<DWORD>& launcherPids, ProcessHandle& launcher, Logger& log, bool immediate) {
-    if (!config.closeAfterGame || !launcher.process) return;
+bool CloseStartedLauncher(const Configuration& config, const Installation& installation,
+    const std::unordered_set<DWORD>& launcherPids, ProcessHandle& launcher, Logger& log,
+    bool immediate, const std::unordered_set<DWORD>& baseline) {
+    if (!config.closeAfterGame || !launcher.process) return true;
     if (WaitForSingleObject(launcher.process, 0) == WAIT_OBJECT_0) {
         DWORD exitCode = 0;
         GetExitCodeProcess(launcher.process, &exitCode);
         log.Info(L"launcher.closed", L"mode=already_exited pid=" + std::to_wstring(launcher.pid) + L" exitCode=" + std::to_wstring(exitCode));
         TerminateChildMonitors(config, launcher.pid, log);
-        return;
+        return true;
     }
-    if (immediate && config.forceTerminateAfterTimeout) {
-        log.Info(L"launcher.close_requested", L"pid=" + std::to_wstring(launcher.pid) + L" immediate=true");
+    if (!ProcessMatchesIdentity(launcher, installation.launcher)) {
+        log.Info(L"launcher.close_skipped", L"reason=identity_mismatch pid=" + std::to_wstring(launcher.pid));
+        return true;
+    }
+    const auto runningGames = ExcludeBaseline(MatchingProcesses(config.gameProcessName, installation.game), baseline);
+    if (!runningGames.empty()) {
+        log.Info(L"launcher.close_skipped", L"reason=game_still_running pid=" + std::to_wstring(launcher.pid) +
+            L" gamePid=" + std::to_wstring(runningGames.front()));
+        return false;
+    }
+    if (immediate) {
+        log.Info(L"launcher.close_requested", L"pid=" + std::to_wstring(launcher.pid) + L" immediate=true mode=hidden_immediate");
         // The official launcher restores its main window as soon as the game exits.
-        // Terminate it while hidden so that window never flashes on screen.
+        // Re-check identity and running games, then terminate it while hidden so that window never flashes.
+        if (!ProcessMatchesIdentity(launcher, installation.launcher) ||
+            !ExcludeBaseline(MatchingProcesses(config.gameProcessName, installation.game), baseline).empty()) {
+            log.Info(L"launcher.close_skipped", L"reason=state_changed_before_terminate pid=" + std::to_wstring(launcher.pid));
+            return false;
+        }
         if (!TerminateProcess(launcher.process, 0)) throw BridgeError(20, "Unable to terminate the bridge-started launcher: " + Utf8(Win32Message()));
         WaitForSingleObject(launcher.process, 5000);
         log.Info(L"launcher.closed", L"mode=forced_immediate pid=" + std::to_wstring(launcher.pid));
         TerminateChildMonitors(config, launcher.pid, log);
-        return;
+        return true;
     }
     log.Info(L"launcher.close_requested", L"pid=" + std::to_wstring(launcher.pid) + L" gracefulTimeoutSeconds=" + std::to_wstring(config.gracefulCloseSeconds));
     auto windows = FindLauncherWindows(launcherPids, config);
@@ -1119,7 +1451,7 @@ void CloseStartedLauncher(const Configuration& config, const std::unordered_set<
     }
     if (!target && !config.forceTerminateAfterTimeout) {
         log.Info(L"launcher.close_timeout", L"official launcher window not found; force termination disabled");
-        return;
+        return true;
     }
     if (target) PostMessageW(target, WM_CLOSE, 0, 0);
     const DWORD result = target ? WaitForSingleObject(launcher.process, static_cast<DWORD>(config.gracefulCloseSeconds * 1000)) : WAIT_TIMEOUT;
@@ -1128,21 +1460,27 @@ void CloseStartedLauncher(const Configuration& config, const std::unordered_set<
         GetExitCodeProcess(launcher.process, &exitCode);
         log.Info(L"launcher.closed", L"mode=graceful pid=" + std::to_wstring(launcher.pid) + L" exitCode=" + std::to_wstring(exitCode));
         TerminateChildMonitors(config, launcher.pid, log);
-        return;
+        return true;
     }
     if (!config.forceTerminateAfterTimeout) {
         log.Info(L"launcher.close_timeout", L"official launcher remained in tray; force termination disabled");
-        return;
+        return true;
+    }
+    if (!ProcessMatchesIdentity(launcher, installation.launcher) ||
+        !ExcludeBaseline(MatchingProcesses(config.gameProcessName, installation.game), baseline).empty()) {
+        log.Info(L"launcher.close_skipped", L"reason=state_changed_before_terminate pid=" + std::to_wstring(launcher.pid));
+        return false;
     }
     if (!TerminateProcess(launcher.process, 0)) throw BridgeError(20, "Unable to terminate the bridge-started launcher: " + Utf8(Win32Message()));
     WaitForSingleObject(launcher.process, 5000);
     log.Info(L"launcher.closed", L"mode=forced pid=" + std::to_wstring(launcher.pid));
     TerminateChildMonitors(config, launcher.pid, log);
+    return true;
 }
 
 class InstanceLock {
 public:
-    explicit InstanceLock(const fs::path& root, Logger* log = nullptr) {
+    explicit InstanceLock(const fs::path& root, Logger* log = nullptr, DWORD skipPid = 0) {
         std::hash<std::wstring> hasher;
         const std::wstring name = L"Local\\SilverPalaceLaunchBridge-" + std::to_wstring(hasher(Canonical(root).wstring()));
         HANDLE gate = CreateMutexW(nullptr, FALSE, (name + L"-restart").c_str());
@@ -1153,7 +1491,7 @@ public:
             throw BridgeError(4, "Unable to restart the previous bridge instance");
         }
         try {
-            if (log) RestartOthers(root, *log);
+            if (log) RestartOthers(root, *log, skipPid);
             mutex_ = CreateMutexW(nullptr, TRUE, name.c_str());
             acquired_ = mutex_ && GetLastError() != ERROR_ALREADY_EXISTS;
             if (mutex_ && !acquired_) {
@@ -1177,13 +1515,13 @@ public:
         return VerQueryValueW(data.data(), L"\\StringFileInfo\\080404B0\\ProductName", reinterpret_cast<void**>(&product), &length)
             && length && wcscmp(product, ProductName) == 0;
     }
-    static void RestartOthers(const fs::path& root, Logger& log) {
+    static void RestartOthers(const fs::path& root, Logger& log, DWORD skipPid) {
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == INVALID_HANDLE_VALUE) throw BridgeError(4, "Unable to restart the previous bridge instance");
         std::vector<DWORD> candidates;
         PROCESSENTRY32W entry{sizeof(entry)};
         if (Process32FirstW(snapshot, &entry)) do {
-            if (entry.th32ProcessID != GetCurrentProcessId()) candidates.push_back(entry.th32ProcessID);
+            if (entry.th32ProcessID != GetCurrentProcessId() && entry.th32ProcessID != skipPid) candidates.push_back(entry.th32ProcessID);
         } while (Process32NextW(snapshot, &entry));
         CloseHandle(snapshot);
         for (DWORD pid : candidates) {
@@ -1206,17 +1544,26 @@ private:
 
 int Run(const Options& options, const Configuration& config, const Installation& installation, Logger& log) {
     const auto bridgeStarted = std::chrono::steady_clock::now();
-    log.Info(L"bridge.start", L"version=" + std::wstring(BridgeVersion) + L" root=" + installation.root.wstring() +
+    log.Info(L"bridge.start", L"version=" + std::wstring(BridgeVersion) + L" bridgePid=" + std::to_wstring(GetCurrentProcessId()) +
+        L" runId=" + log.runId() + L" os=" + WindowsVersionString() + L" arch=" + ArchitectureString() +
+        L" elevated=" + (IsProcessElevated() ? L"true" : L"false") +
+        L" elevationParentPid=" + std::to_wstring(options.elevationParentPid) +
+        L" root=" + installation.root.wstring() +
         L" launcher=" + installation.launcher.wstring() + L" game=" + installation.game.wstring() +
         (config.file.empty() ? L" config=default" : L" config=" + config.file.wstring()) +
         (options.validate ? L" validate=true" : L" validate=false") +
         (options.steamCommandTailIgnored ? L" steamCommandTailIgnored=true" : L" steamCommandTailIgnored=false"));
+    log.Info(L"bridge.config", config.Describe());
     if (options.validate) {
+        const auto existing = MatchingProcesses(config.gameProcessName, installation.game);
+        log.Info(L"process.check", L"gameProcessName=" + config.gameProcessName +
+            L" existingGameCount=" + std::to_wstring(existing.size()) +
+            L" expectedGamePath=" + installation.game.wstring());
         log.Info(L"bridge.validate_success", L"paths, configuration and logging validated");
         return 0;
     }
 
-    InstanceLock lock(installation.root, &log);
+    InstanceLock lock(installation.root, &log, options.elevationParentPid);
     if (!lock.acquired()) throw BridgeError(4, "Another bridge instance is already running for this installation");
 
     const auto existingGames = MatchingProcesses(config.gameProcessName, installation.game);
@@ -1224,13 +1571,13 @@ int Run(const Options& options, const Configuration& config, const Installation&
         log.Info(L"game.reattached", L"pid=" + std::to_wstring(existingGames.front()) + L" tracking existing game path=" + installation.game.wstring());
         std::optional<std::chrono::steady_clock::time_point> absent;
         while (true) {
-            if (!MatchingProcesses(config.gameProcessName, installation.game).empty()) absent.reset();
-            else if (!absent) absent = std::chrono::steady_clock::now();
-            if (absent && std::chrono::steady_clock::now() - *absent >= std::chrono::seconds(config.exitDebounceSeconds)) break;
+            const bool running = !MatchingProcesses(config.gameProcessName, installation.game).empty();
+            if (UpdateExitDebounce(running, absent, std::chrono::steady_clock::now(), config.exitDebounceSeconds)) break;
             Sleep(config.pollMilliseconds);
         }
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - bridgeStarted).count();
-        log.Info(L"bridge.complete", L"reattached game exited; exitCode=unavailable elapsedSeconds=" + std::to_wstring(elapsed));
+        log.Info(L"bridge.complete", L"reattached game exited; exitCode=unavailable elapsedSeconds=" + std::to_wstring(elapsed) +
+            L" debounceSeconds=" + std::to_wstring(config.exitDebounceSeconds));
         return 0;
     }
 
@@ -1239,11 +1586,13 @@ int Run(const Options& options, const Configuration& config, const Installation&
     ProcessHandle startedLauncher;
     DWORD expectedPid = 0;
     if (launcherPids.empty()) {
-        startedLauncher = StartProcess(installation.launcher, L"", installation.root, config.startHidden);
+        startedLauncher = StartProcess(installation.launcher, config.launcherArguments, installation.root, config.startHidden);
         expectedPid = startedLauncher.pid;
         launcherPids.insert(expectedPid);
+        const std::wstring commandLine = QuoteArgument(installation.launcher.wstring()) +
+            (config.launcherArguments.empty() ? L"" : L" " + config.launcherArguments);
         log.Info(L"launcher.started", L"pid=" + std::to_wstring(expectedPid) + L" hidden=" + (config.startHidden ? L"true" : L"false") +
-            L" workingDirectory=" + installation.root.wstring());
+            L" command=" + commandLine + L" workingDirectory=" + installation.root.wstring());
     } else {
         expectedPid = *launcherPids.begin();
         log.Info(L"launcher.attached", L"pid=" + std::to_wstring(expectedPid));
@@ -1261,15 +1610,13 @@ int Run(const Options& options, const Configuration& config, const Installation&
     if (!ui.initError().empty()) log.Info(L"launcher.ui_init_failed", ui.initError());
 
     const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(config.readyTimeoutSeconds);
-    std::optional<std::chrono::steady_clock::time_point> updateFirstSeen;
-    std::optional<std::chrono::steady_clock::time_point> uiUnavailableSince;
     auto nextUiErrorLog = std::chrono::steady_clock::time_point{};
     std::wstring lastStatusText;
     bool lastStatusEnabled = false;
-    RECT readyButtonRect{};
     bool ready = false;
     bool fallbackUiUnavailable = false;
     std::wstring lastKnownText;
+    LauncherStateMachine stateMachine(config);
 
     while (std::chrono::steady_clock::now() < readyDeadline) {
         if (!LauncherAlive(installation)) throw BridgeError(7, "The official launcher exited while waiting for the start button");
@@ -1280,44 +1627,33 @@ int Run(const Options& options, const Configuration& config, const Installation&
             nextUiErrorLog = std::chrono::steady_clock::now() + 10s;
         }
         if (state.buttonFound) {
-            uiUnavailableSince.reset();
             if (state.text != lastStatusText || state.buttonEnabled != lastStatusEnabled) {
                 log.Info(L"launcher.status", L"text=" + state.text + L" enabled=" + (state.buttonEnabled ? L"true" : L"false"));
                 lastStatusText = state.text;
                 lastStatusEnabled = state.buttonEnabled;
             }
             if (!state.text.empty()) lastKnownText = state.text;
-            std::wstring matchedReady;
-            if (IsReadyText(state.text, config, matchedReady)) {
-                updateFirstSeen.reset();
-                if (state.buttonEnabled) {
-                    ready = true;
-                    readyButtonRect = state.buttonRect;
-                    log.Info(L"resource.ready", L"pid=" + std::to_wstring(expectedPid) + L" text=" + matchedReady);
-                    break;
-                }
-            } else {
-                std::wstring matchedKeyword;
-                if (ContainsUpdateKeyword(state.text, config, matchedKeyword)) {
-                    if (!updateFirstSeen) updateFirstSeen = std::chrono::steady_clock::now();
-                    if (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - *updateFirstSeen).count() >= config.updateConfirmMilliseconds) {
-                        log.Info(L"launcher.update_required", L"pid=" + std::to_wstring(expectedPid) + L" text=" + state.text + L" keyword=" + matchedKeyword);
-                        throw BridgeError(8, "Game update is pending or in progress in the official launcher: " + Utf8(state.text));
-                    }
-                } else {
-                    updateFirstSeen.reset();
-                }
-            }
-        } else {
-            if (!uiUnavailableSince) uiUnavailableSince = std::chrono::steady_clock::now();
-            if (config.fallbackOnUiUnavailableSeconds > 0 &&
-                std::chrono::steady_clock::now() - *uiUnavailableSince >= std::chrono::seconds(config.fallbackOnUiUnavailableSeconds)) {
-                ready = true;
-                fallbackUiUnavailable = true;
-                log.Info(L"launcher.ui_unavailable_fallback", L"waitedSeconds=" + std::to_wstring(config.fallbackOnUiUnavailableSeconds) +
-                    L" error=" + uiError);
-                break;
-            }
+        }
+        const auto decision = stateMachine.Evaluate(state, std::chrono::steady_clock::now());
+        if (decision.decision == LauncherDecision::Ready) {
+            ready = true;
+            log.Info(L"resource.ready", L"pid=" + std::to_wstring(expectedPid) + L" text=" + decision.detail);
+            break;
+        }
+        if (decision.decision == LauncherDecision::UpdateRequired) {
+            log.Info(L"launcher.update_required", L"pid=" + std::to_wstring(expectedPid) + L" text=" + state.text + L" keyword=" + decision.detail);
+            throw BridgeError(8, "Game update is pending or in progress in the official launcher: " + Utf8(state.text));
+        }
+        if (decision.decision == LauncherDecision::LoginRequired) {
+            log.Info(L"launcher.login_required", L"pid=" + std::to_wstring(expectedPid) + L" text=" + state.text + L" keyword=" + decision.detail);
+            throw BridgeError(8, "Login is required in the official launcher: " + Utf8(state.text));
+        }
+        if (decision.decision == LauncherDecision::UiUnavailableFallback) {
+            ready = true;
+            fallbackUiUnavailable = true;
+            log.Info(L"launcher.ui_unavailable_fallback", L"waitedSeconds=" + std::to_wstring(config.fallbackOnUiUnavailableSeconds) +
+                L" error=" + uiError);
+            break;
         }
         Sleep(config.pollMilliseconds);
     }
@@ -1335,22 +1671,43 @@ int Run(const Options& options, const Configuration& config, const Installation&
     for (int attempt = 1; attempt <= config.clickRetryCount && games.empty(); ++attempt) {
         if (std::chrono::steady_clock::now() >= gameDeadline) break;
         if (!LauncherAlive(installation)) throw BridgeError(7, "The official launcher exited before the game started");
+        if (!IsWindow(window.handle)) throw BridgeError(8, "The official launcher window disappeared before trigger");
+        DWORD windowPid = 0;
+        GetWindowThreadProcessId(window.handle, &windowPid);
+        if (!launcherPids.contains(windowPid)) throw BridgeError(8, "The official launcher window identity changed before trigger");
         bool clicked = false;
         std::wstring mode;
         if (!fallbackUiUnavailable) {
             std::wstring uiError;
             const UiState current = ui.Query(window.handle, config.statusButtonClassName, uiError);
-            std::wstring matchedKeyword;
-            if (current.buttonFound && !current.text.empty() && ContainsUpdateKeyword(current.text, config, matchedKeyword)) {
-                if (!IsReadyText(current.text, config, matchedKeyword)) {
-                    log.Info(L"launcher.update_required", L"pid=" + std::to_wstring(expectedPid) + L" text=" + current.text + L" keyword=" + matchedKeyword);
-                    throw BridgeError(8, "Game update is pending or in progress in the official launcher: " + Utf8(current.text));
-                }
+            if (!current.buttonFound) {
+                throw BridgeError(8, "The official launcher start button is unavailable before trigger");
             }
-            if (current.buttonFound && current.buttonRect.right > current.buttonRect.left && current.buttonRect.bottom > current.buttonRect.top) {
+            if (current.text != lastStatusText || current.buttonEnabled != lastStatusEnabled) {
+                log.Info(L"launcher.status", L"text=" + current.text + L" enabled=" + (current.buttonEnabled ? L"true" : L"false"));
+                lastStatusText = current.text;
+                lastStatusEnabled = current.buttonEnabled;
+            }
+            std::wstring matched;
+            if (ContainsUpdateKeyword(current.text, config, matched)) {
+                log.Info(L"launcher.update_required", L"pid=" + std::to_wstring(expectedPid) + L" text=" + current.text + L" keyword=" + matched);
+                throw BridgeError(8, "Game update is pending or in progress in the official launcher: " + Utf8(current.text));
+            }
+            if (ContainsAnyKeyword(current.text, config.loginKeywords, matched)) {
+                log.Info(L"launcher.login_required", L"pid=" + std::to_wstring(expectedPid) + L" text=" + current.text + L" keyword=" + matched);
+                throw BridgeError(8, "Login is required in the official launcher: " + Utf8(current.text));
+            }
+            if (!current.buttonEnabled || !IsReadyText(current.text, config, matched)) {
+                log.Info(L"launcher.not_ready_before_trigger", L"pid=" + std::to_wstring(expectedPid) + L" text=" + current.text +
+                    L" enabled=" + (current.buttonEnabled ? L"true" : L"false"));
+                throw BridgeError(8, "The official launcher is no longer ready before trigger: " + Utf8(current.text));
+            }
+            if (current.buttonRect.right > current.buttonRect.left && current.buttonRect.bottom > current.buttonRect.top) {
                 const int screenX = current.buttonRect.left + (current.buttonRect.right - current.buttonRect.left) / 2;
                 const int screenY = current.buttonRect.top + (current.buttonRect.bottom - current.buttonRect.top) / 2;
                 if (ClickScreenPoint(window.handle, screenX, screenY)) { clicked = true; mode = L"ui_click"; }
+            } else {
+                log.Info(L"launcher.button_bounds_unavailable", L"fallback=relative_click");
             }
         }
         if (!clicked) {
@@ -1358,9 +1715,11 @@ int Run(const Options& options, const Configuration& config, const Installation&
             mode = L"relative_click";
         }
         if (!clicked) throw BridgeError(8, "Unable to send mouse messages to the launcher window");
-        log.Info(L"launcher.triggered", L"mode=" + mode + L" attempt=" + std::to_wstring(attempt));
+        log.Info(L"launcher.triggered", L"mode=" + mode + L" attempt=" + std::to_wstring(attempt) +
+            L" text=" + (fallbackUiUnavailable ? L"<ui_unavailable>" : lastStatusText));
         const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(gameDeadline - std::chrono::steady_clock::now()).count();
-        const int waitSeconds = std::max(1, static_cast<int>(std::min<long long>(config.clickWaitSeconds, remaining)));
+        const long long waitLimit = attempt >= config.clickRetryCount ? remaining : std::min<long long>(config.clickWaitSeconds, remaining);
+        const int waitSeconds = std::max(1, static_cast<int>(waitLimit));
         games = WaitForGame(installation, config, baseline, waitSeconds);
         if (games.empty() && attempt < config.clickRetryCount) log.Debug(L"launcher.trigger_retry", L"attempt=" + std::to_wstring(attempt));
     }
@@ -1370,27 +1729,27 @@ int Run(const Options& options, const Configuration& config, const Installation&
     ProcessHandle gameHandle(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, games.front()), games.front());
     std::optional<std::chrono::steady_clock::time_point> absentSince;
     auto nextHeartbeat = std::chrono::steady_clock::time_point{};
-    bool launcherCloseStarted = false;
-    auto closeLauncher = [&](bool immediate) {
-        if (launcherCloseStarted) return;
-        launcherCloseStarted = true;
-        CloseStartedLauncher(config, launcherPids, startedLauncher, log, immediate);
-    };
+    bool launcherCloseDone = false;
+    const bool immediateClose = config.closeMode == L"immediate";
     while (true) {
         DWORD waitResult = WAIT_TIMEOUT;
         if (gameHandle.process) waitResult = WaitForSingleObject(gameHandle.process, static_cast<DWORD>(config.pollMilliseconds));
         else Sleep(config.pollMilliseconds);
+        auto current = ExcludeBaseline(MatchingProcesses(config.gameProcessName, installation.game), baseline);
         if (waitResult == WAIT_OBJECT_0) {
-            // Do not wait for the exit debounce here: the official launcher restores
-            // its main window immediately when the game process exits.
-            closeLauncher(true);
-            Sleep(config.pollMilliseconds);
+            if (current.empty()) {
+                if (!launcherCloseDone) {
+                    const bool closed = CloseStartedLauncher(config, installation, launcherPids, startedLauncher, log,
+                        immediateClose, baseline);
+                    if (closed) launcherCloseDone = true;
+                }
+            } else if (current.front() != gameHandle.pid) {
+                log.Info(L"game.reattached", L"pid=" + std::to_wstring(current.front()) + L" tracking restarted game path=" + installation.game.wstring());
+                gameHandle = ProcessHandle(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, current.front()), current.front());
+            }
         }
-        auto current = MatchingProcesses(config.gameProcessName, installation.game);
-        std::erase_if(current, [&](DWORD id) { return baseline.contains(id); });
-        if (!current.empty()) absentSince.reset();
-        else if (!absentSince) absentSince = std::chrono::steady_clock::now();
-        if (absentSince && std::chrono::steady_clock::now() - *absentSince >= std::chrono::seconds(config.exitDebounceSeconds)) break;
+        const bool gameRunning = !current.empty();
+        if (UpdateExitDebounce(gameRunning, absentSince, std::chrono::steady_clock::now(), config.exitDebounceSeconds)) break;
         if (std::chrono::steady_clock::now() >= nextHeartbeat) {
             log.Debug(L"game.heartbeat", current.empty() ? L"game temporarily absent" : L"pid=" + std::to_wstring(current.front()));
             nextHeartbeat = std::chrono::steady_clock::now() + 60s;
@@ -1398,13 +1757,91 @@ int Run(const Options& options, const Configuration& config, const Installation&
     }
     DWORD gameExitCode = STILL_ACTIVE;
     if (gameHandle.process) { GetExitCodeProcess(gameHandle.process, &gameExitCode); }
-    closeLauncher(false);
+    if (!launcherCloseDone) {
+        CloseStartedLauncher(config, installation, launcherPids, startedLauncher, log, immediateClose, baseline);
+    }
     suppressor.Stop();
     const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - bridgeStarted).count();
     log.Info(L"bridge.complete", L"game exited; gameExitCode=" + (gameExitCode == STILL_ACTIVE ? L"unavailable" : std::to_wstring(gameExitCode)) +
-        L" elapsedSeconds=" + std::to_wstring(elapsed) + L" debounceSeconds=" + std::to_wstring(config.exitDebounceSeconds));
+        L" elapsedSeconds=" + std::to_wstring(elapsed) + L" debounceSeconds=" + std::to_wstring(config.exitDebounceSeconds) +
+        L" closeMode=" + config.closeMode);
     return 0;
 }
+
+#ifdef SPLB_TEST_BUILD
+int RunSelfTests(Logger& log) {
+    int checks = 0;
+    auto expect = [&](bool condition, const char* name) {
+        if (!condition) throw BridgeError(30, std::string("Self-test failed: ") + name);
+        ++checks;
+    };
+    Configuration config;
+    expect(config.clickRetryCount == 1, "default single trigger");
+    expect(config.closeMode == L"immediate", "default immediate close mode");
+    config.updateConfirmMilliseconds = 1000;
+    config.fallbackOnUiUnavailableSeconds = 2;
+    const auto base = std::chrono::steady_clock::now();
+
+    LauncherStateMachine machine(config);
+    UiState ready;
+    ready.uiAvailable = true;
+    ready.buttonFound = true;
+    ready.buttonEnabled = true;
+    ready.text = L"开始游戏";
+    expect(machine.Evaluate(ready, base).decision == LauncherDecision::Ready, "ready state");
+    UiState disabled = ready;
+    disabled.buttonEnabled = false;
+    expect(machine.Evaluate(disabled, base).decision == LauncherDecision::Wait, "disabled ready waits");
+    UiState update;
+    update.uiAvailable = true;
+    update.buttonFound = true;
+    update.buttonEnabled = false;
+    update.text = L"正在更新";
+    expect(machine.Evaluate(update, base).decision == LauncherDecision::Wait, "update debounce starts");
+    expect(machine.Evaluate(update, base + 500ms).decision == LauncherDecision::Wait, "update debounce mid");
+    expect(machine.Evaluate(update, base + 1000ms).decision == LauncherDecision::UpdateRequired, "update required after confirm");
+    expect(machine.Evaluate(ready, base + 1100ms).decision == LauncherDecision::Ready, "ready resets update state");
+    expect(machine.Evaluate(update, base + 1200ms).decision == LauncherDecision::Wait, "update timer reset after ready");
+    expect(machine.Evaluate(update, base + 2300ms).decision == LauncherDecision::UpdateRequired, "update confirm repeats");
+
+    UiState login;
+    login.uiAvailable = true;
+    login.buttonFound = true;
+    login.buttonEnabled = true;
+    login.text = L"请登录";
+    expect(machine.Evaluate(login, base + 2400ms).decision == LauncherDecision::Wait, "login debounce starts");
+    expect(machine.Evaluate(login, base + 3400ms).decision == LauncherDecision::LoginRequired, "login required after confirm");
+    expect(machine.Evaluate(ready, base + 3500ms).decision == LauncherDecision::Ready, "ready resets login state");
+
+    LauncherStateMachine fallbackMachine(config);
+    UiState absent;
+    expect(fallbackMachine.Evaluate(absent, base).decision == LauncherDecision::Wait, "ui fallback starts");
+    expect(fallbackMachine.Evaluate(absent, base + 1500ms).decision == LauncherDecision::Wait, "ui fallback mid");
+    expect(fallbackMachine.Evaluate(absent, base + 2000ms).decision == LauncherDecision::UiUnavailableFallback, "ui fallback reached");
+    expect(fallbackMachine.Evaluate(ready, base + 2100ms).decision == LauncherDecision::Ready, "ui returns ready");
+    expect(fallbackMachine.Evaluate(absent, base + 2200ms).decision == LauncherDecision::Wait, "ui fallback timer reset");
+
+    std::optional<std::chrono::steady_clock::time_point> absentSince;
+    expect(!UpdateExitDebounce(false, absentSince, base, 3), "debounce starts");
+    expect(!UpdateExitDebounce(true, absentSince, base + 1s, 3), "game running resets debounce");
+    expect(!absentSince.has_value(), "absent timer cleared");
+    expect(!UpdateExitDebounce(false, absentSince, base + 2s, 3), "debounce restarts");
+    expect(UpdateExitDebounce(false, absentSince, base + 5s, 3), "debounce elapsed");
+
+    const std::unordered_set<DWORD> baseline{10, 20};
+    const auto filtered = ExcludeBaseline({20, 30}, baseline);
+    expect(filtered.size() == 1 && filtered[0] == 30, "baseline process excluded");
+    const auto root = fs::temp_directory_path() / L"splb-selftest-root";
+    expect(IsPathInside(root, root / L"child" / L"game.exe"), "path inside root");
+    expect(!IsPathInside(root, fs::path(root.wstring() + L"2") / L"game.exe"), "similar path prefix rejected");
+    std::vector<long long> v1, v2;
+    expect(ParseVersionFolder(L"1.2.10.0", v1) && ParseVersionFolder(L"1.2.8.2416", v2), "version parsing");
+    expect(CompareVersionParts(v1, v2) > 0, "version ordering");
+
+    log.Info(L"selftest.passed", L"checks=" + std::to_wstring(checks));
+    return 0;
+}
+#endif
 
 std::wstring ChineseErrorHint(const std::string& message) {
     auto has = [&](const char* needle) { return message.find(needle) != std::string::npos; };
@@ -1412,6 +1849,12 @@ std::wstring ChineseErrorHint(const std::string& message) {
         return L"无法退出旧桥接器，请在任务管理器中结束旧桥接器后重试，并检查权限是否一致。";
     if (has("update is pending or in progress"))
         return L"检测到游戏需要更新或官方启动器正在更新，已恢复官方启动器窗口；请在其中完成更新后重新运行桥接器。";
+    if (has("Login is required"))
+        return L"检测到官方启动器需要登录，已恢复官方启动器窗口；请在其中完成登录后重新运行桥接器。";
+    if (has("Multiple official launcher candidates") || has("Multiple game executable candidates"))
+        return L"安装目录中发现多个候选启动器或游戏本体，无法确定使用哪一个；请删除多余副本或用 INI 明确指定路径。";
+    if (has("no longer ready before trigger") || has("unavailable before trigger") || has("window disappeared before trigger") || has("window identity changed before trigger"))
+        return L"点击开始前官方启动器状态或窗口发生变化，已恢复启动器窗口；请确认已登录且未在更新后重试。";
     if (has("Timed out waiting for the official launcher to become ready"))
         return L"等待官方启动器就绪超时，已恢复启动器窗口。请检查启动器是否在更新、校验资源或弹出提示；处理完成后重试。";
     if (has("Another bridge instance"))
@@ -1439,13 +1882,13 @@ std::wstring ChineseErrorHint(const std::string& message) {
 
 void ShowHelp(bool noDialog) {
     const wchar_t* text =
-        L"SilverPalaceLaunchBridge 1.0.0\n\n"
+        L"SilverPalaceLaunchBridge 1.1.0\n\n"
         L"用法：\n"
         L"  SilverPalaceLaunchBridge.exe [--install-root <目录>] [--config <ini>] [--no-dialog]\n"
         L"  SilverPalaceLaunchBridge.exe --validate [--install-root <目录>] [--config <ini>] [--no-dialog]\n\n"
-        L"将 EXE 放在官方启动器安装根目录（或任意子目录）后直接双击即可。\n"
+        L"将 EXE 放在官方启动器安装根目录（或任意子目录）后直接双击即可；需要管理员权限时会自动请求 UAC。\n"
         L"启动器会短暂隐藏，等待官方界面显示“开始游戏”后自动点击，并跟踪游戏进程直至退出。\n"
-        L"若检测到官方启动器需要更新，会恢复窗口并提示先在启动器中完成更新。";
+        L"若检测到官方启动器需要更新或登录，会恢复窗口并提示。";
     if (noDialog) return;
     MessageBoxW(nullptr, text, ProductName, MB_OK | MB_ICONINFORMATION);
 }
@@ -1458,6 +1901,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     try {
         options = ParseOptions();
         if (options.help) { ShowHelp(options.noDialog); return 0; }
+#ifdef SPLB_TEST_BUILD
+        if (options.selfTest) {
+            logger.emplace();
+            return RunSelfTests(*logger);
+        }
+#else
+        if (!options.noElevate && !IsProcessElevated()) {
+            return RunElevatedAndWait(options);
+        }
+#endif
         logger.emplace();
         if (!options.ignoredArguments.empty())
             logger->Info(L"arguments.ignored", L"count=" + std::to_wstring(options.ignoredArguments.size()) + L" values=" + FormatIgnoredArguments(options));

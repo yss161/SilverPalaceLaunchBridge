@@ -26,6 +26,10 @@ jobs:
         shell: pwsh
         run: ./tests/Test-Bridge.ps1
 
+      - name: Run capture tests
+        shell: pwsh
+        run: ./capture/Test-Capture.ps1
+
       - name: Upload bridge EXE
         uses: actions/upload-artifact@v4
         with:
